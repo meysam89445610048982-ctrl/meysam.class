@@ -136,6 +136,10 @@ export interface DbClass {
   teacher_name: string;
   status: 'active' | 'ended';
   schedule: string;
+  weekdays: string;
+  class_date: string;
+  start_time: string;
+  end_time: string;
   global_chat_enabled: boolean;
   created_at: string;
   student_count?: number;
@@ -209,6 +213,12 @@ export async function ensureDbReady(): Promise<void> {
       const schemaPath = path.resolve(process.cwd(), 'database', 'schema.sql');
       const ddl = fs.readFileSync(schemaPath, 'utf8');
       await getPgPool().query(ddl);
+      await getPgPool().query(`
+        ALTER TABLE classes ADD COLUMN IF NOT EXISTS weekdays TEXT NOT NULL DEFAULT '';
+        ALTER TABLE classes ADD COLUMN IF NOT EXISTS class_date TEXT NOT NULL DEFAULT '';
+        ALTER TABLE classes ADD COLUMN IF NOT EXISTS start_time TEXT NOT NULL DEFAULT '';
+        ALTER TABLE classes ADD COLUMN IF NOT EXISTS end_time TEXT NOT NULL DEFAULT '';
+      `);
     } else {
       const db = getSqliteDb();
       db.exec(`
@@ -229,6 +239,10 @@ export async function ensureDbReady(): Promise<void> {
           teacher_name TEXT NOT NULL,
           status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'ended')),
           schedule TEXT NOT NULL DEFAULT '',
+          weekdays TEXT NOT NULL DEFAULT '',
+          class_date TEXT NOT NULL DEFAULT '',
+          start_time TEXT NOT NULL DEFAULT '',
+          end_time TEXT NOT NULL DEFAULT '',
           global_chat_enabled INTEGER NOT NULL DEFAULT 1,
           created_at TEXT NOT NULL DEFAULT (datetime('now'))
         );
@@ -262,6 +276,24 @@ export async function ensureDbReady(): Promise<void> {
         CREATE INDEX IF NOT EXISTS idx_chat_messages_class_id
           ON chat_messages (class_id, created_at);
       `);
+
+      const existingCols = new Set(
+        (db.prepare('PRAGMA table_info(classes)').all() as Array<{ name: string }>).map(
+          (c) => c.name
+        )
+      );
+      if (!existingCols.has('weekdays')) {
+        db.exec("ALTER TABLE classes ADD COLUMN weekdays TEXT NOT NULL DEFAULT '';");
+      }
+      if (!existingCols.has('class_date')) {
+        db.exec("ALTER TABLE classes ADD COLUMN class_date TEXT NOT NULL DEFAULT '';");
+      }
+      if (!existingCols.has('start_time')) {
+        db.exec("ALTER TABLE classes ADD COLUMN start_time TEXT NOT NULL DEFAULT '';");
+      }
+      if (!existingCols.has('end_time')) {
+        db.exec("ALTER TABLE classes ADD COLUMN end_time TEXT NOT NULL DEFAULT '';");
+      }
     }
 
     await seedInitialDataIfEmpty();
@@ -269,61 +301,72 @@ export async function ensureDbReady(): Promise<void> {
   return initPromise;
 }
 
+async function generateUnusedRandomCode(used: Set<string>): Promise<string> {
+  for (let i = 0; i < 30; i++) {
+    const candidate = String(crypto.randomInt(100000, 1000000));
+    if (!used.has(candidate) && !(await isActiveCodeTaken(candidate))) {
+      used.add(candidate);
+      return candidate;
+    }
+  }
+  return String(crypto.randomInt(100000, 1000000));
+}
+
 async function seedInitialDataIfEmpty(): Promise<void> {
   const existing = await findTeacherByName('دکتر سهراب کیانی');
   if (existing) return;
 
   const defaultTeacher = await createTeacher('دکتر سهراب کیانی', INITIAL_TEACHER_PASSWORD, true);
+  const usedCodes = new Set<string>();
+  const todayIso = new Date().toISOString().slice(0, 10);
 
-  const seedClasses = [
+  const seedSpecs = [
     {
-      id: 'cls-482915',
       title: 'ریاضی گسسته - پایه دوازدهم',
-      code: '482915',
       status: 'active' as const,
-      schedule: 'شنبه و دوشنبه • ساعت ۱۶:۰۰',
+      weekdays: 'دوشنبه، چهارشنبه',
+      classDate: todayIso,
+      startTime: '16:00',
+      endTime: '17:30',
+      schedule: 'دوشنبه و چهارشنبه • ساعت ۱۶:۰۰ تا ۱۷:۳۰',
     },
     {
-      id: 'cls-739204',
       title: 'فیزیک مکانیک و حرکت‌شناسی',
-      code: '739204',
       status: 'active' as const,
-      schedule: 'یکشنبه و سه‌شنبه • ساعت ۱۸:۳۰',
+      weekdays: 'یکشنبه، سه‌شنبه',
+      classDate: todayIso,
+      startTime: '18:00',
+      endTime: '19:30',
+      schedule: 'یکشنبه و سه‌شنبه • ساعت ۱۸:۰۰ تا ۱۹:۳۰',
     },
     {
-      id: 'cls-195638',
       title: 'مبانی برنامه‌نویسی پایتون',
-      code: '195638',
       status: 'active' as const,
-      schedule: 'چهارشنبه • ساعت ۱۷:۰۰',
+      weekdays: 'چهارشنبه',
+      classDate: todayIso,
+      startTime: '17:00',
+      endTime: '18:30',
+      schedule: 'چهارشنبه • ساعت ۱۷:۰۰ تا ۱۸:۳۰',
     },
     {
-      id: 'cls-482910',
       title: 'کارگاه تخصصی طراحی رابط کاربری',
-      code: '482910',
       status: 'active' as const,
-      schedule: 'پنج‌شنبه • ساعت ۱۰:۰۰',
+      weekdays: 'شنبه، دوشنبه',
+      classDate: todayIso,
+      startTime: '10:00',
+      endTime: '11:30',
+      schedule: 'شنبه و دوشنبه • ساعت ۱۰:۰۰ تا ۱۱:۳۰',
     },
     {
-      id: 'cls-604127',
       title: 'آمادگی آزمون المپیاد ریاضی',
-      code: '604127',
       status: 'ended' as const,
-      schedule: 'اتمام دوره: اسفند ۱۴۰۳',
+      weekdays: 'پنج‌شنبه',
+      classDate: todayIso,
+      startTime: '09:00',
+      endTime: '11:00',
+      schedule: 'پنج‌شنبه • ساعت ۰۹:۰۰ تا ۱۱:۰۰ (پایان‌یافته)',
     },
   ];
-
-  for (const cls of seedClasses) {
-    await insertClassRow({
-      id: cls.id,
-      title: cls.title,
-      code: cls.code,
-      teacherId: defaultTeacher.id,
-      teacherName: defaultTeacher.name,
-      status: cls.status,
-      schedule: cls.schedule,
-    });
-  }
 
   const seedStudents = [
     { id: 'stu-negar', name: 'نگار محمدی', grade: 'پایه یازدهم', micAllowed: true },
@@ -334,9 +377,28 @@ async function seedInitialDataIfEmpty(): Promise<void> {
     { id: 'stu-kianoosh', name: 'کیانوش فرهادی', grade: 'پایه دوازدهم', micAllowed: true },
   ];
 
-  for (const cls of seedClasses.slice(0, 4)) {
+  const seededClasses: DbClass[] = [];
+  for (const spec of seedSpecs) {
+    const code = await generateUnusedRandomCode(usedCodes);
+    const inserted = await insertClassRow({
+      id: `cls-${crypto.randomUUID()}`,
+      title: spec.title,
+      code,
+      teacherId: defaultTeacher.id,
+      teacherName: defaultTeacher.name,
+      status: spec.status,
+      schedule: spec.schedule,
+      weekdays: spec.weekdays,
+      classDate: spec.classDate,
+      startTime: spec.startTime,
+      endTime: spec.endTime,
+    });
+    seededClasses.push(inserted);
+  }
+
+  for (const cls of seededClasses.slice(0, 4)) {
     for (const s of seedStudents) {
-      await addStudentToClass(cls.id, s.name, s.grade, s.micAllowed, `${s.id}-${cls.code}`);
+      await addStudentToClass(cls.id, s.name, s.grade, s.micAllowed, `${s.id}-${cls.id}`);
     }
     await saveChatMessage(
       cls.id,
@@ -364,23 +426,38 @@ function mapSqliteClass(row: Record<string, unknown>): DbClass {
     teacher_name: String(row.teacher_name),
     status: row.status === 'ended' ? 'ended' : 'active',
     schedule: String(row.schedule ?? ''),
+    weekdays: String(row.weekdays ?? ''),
+    class_date: String(row.class_date ?? ''),
+    start_time: String(row.start_time ?? ''),
+    end_time: String(row.end_time ?? ''),
     global_chat_enabled: Boolean(row.global_chat_enabled),
     created_at: String(row.created_at),
     student_count: row.student_count !== undefined ? Number(row.student_count) : undefined,
   };
 }
 
+export function normalizeTeacherName(rawName: string): string {
+  return rawName
+    .replace(/\u064A/g, '\u06CC')
+    .replace(/\u0649/g, '\u06CC')
+    .replace(/\u0643/g, '\u06A9')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 export async function findTeacherByName(name: string): Promise<DbTeacher | null> {
+  const normalized = normalizeTeacherName(name);
+  if (!normalized) return null;
   if (usePostgres) {
     const res = await getPgPool().query(
       'SELECT id, name, password_hash, must_change_password FROM teachers WHERE name = $1 LIMIT 1',
-      [name]
+      [normalized]
     );
     return res.rows[0] || null;
   }
   const row = getSqliteDb()
     .prepare('SELECT id, name, password_hash, must_change_password FROM teachers WHERE name = ? LIMIT 1')
-    .get(name) as Record<string, unknown> | undefined;
+    .get(normalized) as Record<string, unknown> | undefined;
   if (!row) return null;
   return {
     id: Number(row.id),
@@ -415,22 +492,23 @@ export async function createTeacher(
   plainPassword: string,
   mustChangePassword = true
 ): Promise<DbTeacher> {
+  const normalized = normalizeTeacherName(name);
   const passwordHash = hashPassword(plainPassword);
   if (usePostgres) {
     const res = await getPgPool().query(
       `INSERT INTO teachers (name, password_hash, must_change_password)
        VALUES ($1, $2, $3)
        RETURNING id, name, password_hash, must_change_password`,
-      [name, passwordHash, mustChangePassword]
+      [normalized, passwordHash, mustChangePassword]
     );
     return res.rows[0];
   }
   const info = getSqliteDb()
     .prepare('INSERT INTO teachers (name, password_hash, must_change_password) VALUES (?, ?, ?)')
-    .run(name, passwordHash, mustChangePassword ? 1 : 0);
+    .run(normalized, passwordHash, mustChangePassword ? 1 : 0);
   return {
     id: Number(info.lastInsertRowid),
-    name,
+    name: normalized,
     password_hash: passwordHash,
     must_change_password: mustChangePassword,
   };
@@ -467,12 +545,21 @@ async function insertClassRow(params: {
   teacherName: string;
   status: 'active' | 'ended';
   schedule: string;
+  weekdays?: string;
+  classDate?: string;
+  startTime?: string;
+  endTime?: string;
 }): Promise<DbClass> {
+  const weekdays = params.weekdays || '';
+  const classDate = params.classDate || '';
+  const startTime = params.startTime || '';
+  const endTime = params.endTime || '';
+
   if (usePostgres) {
     const res = await getPgPool().query(
-      `INSERT INTO classes (id, title, code, teacher_id, teacher_name, status, schedule, global_chat_enabled)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, TRUE)
-       RETURNING id, title, code, teacher_id, teacher_name, status, schedule, global_chat_enabled, created_at`,
+      `INSERT INTO classes (id, title, code, teacher_id, teacher_name, status, schedule, weekdays, class_date, start_time, end_time, global_chat_enabled)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, TRUE)
+       RETURNING id, title, code, teacher_id, teacher_name, status, schedule, weekdays, class_date, start_time, end_time, global_chat_enabled, created_at`,
       [
         params.id,
         params.title,
@@ -481,6 +568,10 @@ async function insertClassRow(params: {
         params.teacherName,
         params.status,
         params.schedule,
+        weekdays,
+        classDate,
+        startTime,
+        endTime,
       ]
     );
     return res.rows[0];
@@ -488,8 +579,8 @@ async function insertClassRow(params: {
 
   const db = getSqliteDb();
   db.prepare(
-    `INSERT INTO classes (id, title, code, teacher_id, teacher_name, status, schedule, global_chat_enabled)
-     VALUES (?, ?, ?, ?, ?, ?, ?, 1)`
+    `INSERT INTO classes (id, title, code, teacher_id, teacher_name, status, schedule, weekdays, class_date, start_time, end_time, global_chat_enabled)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`
   ).run(
     params.id,
     params.title,
@@ -497,7 +588,11 @@ async function insertClassRow(params: {
     params.teacherId,
     params.teacherName,
     params.status,
-    params.schedule
+    params.schedule,
+    weekdays,
+    classDate,
+    startTime,
+    endTime
   );
   const row = db.prepare('SELECT * FROM classes WHERE id = ?').get(params.id) as Record<
     string,
@@ -524,7 +619,13 @@ export async function createUniqueClass(
   teacherId: number,
   teacherName: string,
   title: string,
-  schedule: string
+  schedule: string,
+  details?: {
+    weekdays?: string;
+    classDate?: string;
+    startTime?: string;
+    endTime?: string;
+  }
 ): Promise<DbClass> {
   for (let attempt = 0; attempt < 25; attempt++) {
     const code = String(crypto.randomInt(100000, 1000000));
@@ -539,6 +640,10 @@ export async function createUniqueClass(
         teacherName,
         status: 'active',
         schedule,
+        weekdays: details?.weekdays,
+        classDate: details?.classDate,
+        startTime: details?.startTime,
+        endTime: details?.endTime,
       });
     } catch (err) {
       if (await isActiveCodeTaken(code)) continue;
@@ -546,6 +651,38 @@ export async function createUniqueClass(
     }
   }
   throw new Error('امکان تولید کد یکتا برای کلاس در این لحظه وجود ندارد.');
+}
+
+export async function regenerateClassCode(
+  classId: string,
+  teacherId: number
+): Promise<DbClass | null> {
+  for (let attempt = 0; attempt < 25; attempt++) {
+    const newCode = String(crypto.randomInt(100000, 1000000));
+    if (await isActiveCodeTaken(newCode)) continue;
+    try {
+      if (usePostgres) {
+        const res = await getPgPool().query(
+          `UPDATE classes SET code = $1 WHERE id = $2 AND teacher_id = $3 RETURNING *`,
+          [newCode, classId, teacherId]
+        );
+        return res.rows[0] || null;
+      }
+      const db = getSqliteDb();
+      const info = db
+        .prepare('UPDATE classes SET code = ? WHERE id = ? AND teacher_id = ?')
+        .run(newCode, classId, teacherId);
+      if (info.changes === 0) return null;
+      const row = db
+        .prepare('SELECT * FROM classes WHERE id = ? AND teacher_id = ?')
+        .get(classId, teacherId) as Record<string, unknown> | undefined;
+      return row ? mapSqliteClass(row) : null;
+    } catch (err) {
+      if (await isActiveCodeTaken(newCode)) continue;
+      throw err;
+    }
+  }
+  throw new Error('امکان تولید کد جدید در این لحظه وجود ندارد.');
 }
 
 export async function getClassesForTeacher(teacherId: number): Promise<DbClass[]> {
@@ -577,12 +714,23 @@ export async function getClassesForTeacher(teacherId: number): Promise<DbClass[]
 
 export async function findClassByCodeAnyStatus(code: string): Promise<DbClass | null> {
   if (usePostgres) {
-    const res = await getPgPool().query('SELECT * FROM classes WHERE code = $1 LIMIT 1', [code]);
+    const res = await getPgPool().query(
+      `SELECT * FROM classes
+       WHERE code = $1
+       ORDER BY CASE WHEN status = 'active' THEN 0 ELSE 1 END, created_at DESC
+       LIMIT 1`,
+      [code]
+    );
     return res.rows[0] || null;
   }
-  const row = getSqliteDb().prepare('SELECT * FROM classes WHERE code = ? LIMIT 1').get(code) as
-    | Record<string, unknown>
-    | undefined;
+  const row = getSqliteDb()
+    .prepare(
+      `SELECT * FROM classes
+       WHERE code = ?
+       ORDER BY CASE WHEN status = 'active' THEN 0 ELSE 1 END, created_at DESC
+       LIMIT 1`
+    )
+    .get(code) as Record<string, unknown> | undefined;
   return row ? mapSqliteClass(row) : null;
 }
 

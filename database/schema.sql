@@ -18,6 +18,10 @@ CREATE TABLE IF NOT EXISTS classes (
   teacher_name TEXT NOT NULL,
   status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'ended')),
   schedule TEXT NOT NULL DEFAULT '',
+  weekdays TEXT NOT NULL DEFAULT '',
+  class_date TEXT NOT NULL DEFAULT '',
+  start_time TEXT NOT NULL DEFAULT '',
+  end_time TEXT NOT NULL DEFAULT '',
   global_chat_enabled BOOLEAN NOT NULL DEFAULT TRUE,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );

@@ -21,6 +21,7 @@ import {
   getDatabaseEngine,
   getInitialTeacherPassword,
   getStudentsByClass,
+  regenerateClassCode,
   removeStudentFromClass,
   requireAuth,
   requireTeacherAuth,
@@ -35,6 +36,54 @@ import {
   verifySessionToken,
 } from './backend/db.ts';
 
+function toPersianDigitsServer(input: string): string {
+  const digits = ['۰', '۱', '۲', '۳', '۴', '۵', '۶', '۷', '۸', '۹'];
+  return input.replace(/\d/g, (d) => digits[Number(d)] ?? d);
+}
+
+function formatIsoDatePersian(isoDate: string): string {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(isoDate)) return '';
+  const dt = new Date(`${isoDate}T12:00:00Z`);
+  if (Number.isNaN(dt.getTime())) return isoDate;
+  try {
+    return new Intl.DateTimeFormat('fa-IR', {
+      year: 'numeric',
+      month: 'long',
+      day: 'numeric',
+    }).format(dt);
+  } catch {
+    return toPersianDigitsServer(isoDate);
+  }
+}
+
+function buildScheduleSummary(params: {
+  weekdays: string[];
+  classDate: string;
+  startTime: string;
+  endTime: string;
+  fallbackSchedule?: string;
+}): string {
+  const parts: string[] = [];
+  if (params.weekdays.length > 0) {
+    parts.push(params.weekdays.join(' و '));
+  }
+  if (params.classDate) {
+    const formattedDate = formatIsoDatePersian(params.classDate);
+    if (formattedDate) parts.push(formattedDate);
+  }
+  if (params.startTime && params.endTime) {
+    parts.push(
+      `ساعت ${toPersianDigitsServer(params.startTime)} تا ${toPersianDigitsServer(params.endTime)}`
+    );
+  } else if (params.startTime) {
+    parts.push(`شروع ساعت ${toPersianDigitsServer(params.startTime)}`);
+  } else if (params.endTime) {
+    parts.push(`پایان ساعت ${toPersianDigitsServer(params.endTime)}`);
+  }
+  if (parts.length > 0) return parts.join(' • ');
+  return params.fallbackSchedule?.trim() || 'برگزاری آنلاین • هم‌اکنون';
+}
+
 interface LiveParticipant {
   socketId: string;
   userId: string;
@@ -46,6 +95,7 @@ interface LiveParticipant {
   cameraOn: boolean;
   handRaised: boolean;
   screenSharing: boolean;
+  screenStreamId?: string | null;
   online: boolean;
 }
 
@@ -60,6 +110,44 @@ interface LiveRoomState {
 }
 
 const liveRooms = new Map<string, LiveRoomState>();
+
+function createRateLimiter({
+  windowMs,
+  maxRequests,
+  keyPrefix,
+  message,
+}: {
+  windowMs: number;
+  maxRequests: number;
+  keyPrefix: string;
+  message: string;
+}) {
+  const hits = new Map<string, number[]>();
+  const cleanup = setInterval(() => {
+    const cutoff = Date.now() - windowMs;
+    for (const [key, timestamps] of hits.entries()) {
+      const fresh = timestamps.filter((t) => t > cutoff);
+      if (fresh.length === 0) hits.delete(key);
+      else hits.set(key, fresh);
+    }
+  }, windowMs);
+  cleanup.unref();
+
+  return (req: express.Request, res: express.Response, next: express.NextFunction) => {
+    const ip = req.ip || req.socket.remoteAddress || 'unknown';
+    const key = `${keyPrefix}:${ip}`;
+    const now = Date.now();
+    const cutoff = now - windowMs;
+    const recent = (hits.get(key) || []).filter((t) => t > cutoff);
+    if (recent.length >= maxRequests) {
+      res.status(429).json({ error: message });
+      return;
+    }
+    recent.push(now);
+    hits.set(key, recent);
+    next();
+  };
+}
 
 function formatPersianTimeNow(): string {
   const persianDigits = ['۰', '۱', '۲', '۳', '۴', '۵', '۶', '۷', '۸', '۹'];
@@ -109,8 +197,29 @@ async function broadcastRoomState(io: SocketIOServer, room: LiveRoomState) {
   });
 }
 
-function buildApiRouter(): Router {
+function buildApiRouter(getIo: () => SocketIOServer | null): Router {
   const router = Router();
+
+  const teacherLoginLimiter = createRateLimiter({
+    windowMs: 10 * 60 * 1000,
+    maxRequests: 15,
+    keyPrefix: 'teacher-login',
+    message: 'تعداد تلاش‌های ورود بیش از حد مجاز است. لطفاً چند دقیقه دیگر دوباره تلاش کنید.',
+  });
+
+  const studentJoinLimiter = createRateLimiter({
+    windowMs: 10 * 60 * 1000,
+    maxRequests: 25,
+    keyPrefix: 'student-join',
+    message: 'تعداد تلاش‌های ورود به کلاس بیش از حد مجاز است. لطفاً کمی بعد دوباره تلاش کنید.',
+  });
+
+  const passwordChangeLimiter = createRateLimiter({
+    windowMs: 10 * 60 * 1000,
+    maxRequests: 10,
+    keyPrefix: 'change-pass',
+    message: 'تعداد درخواست‌های تغییر رمز عبور بیش از حد مجاز است.',
+  });
 
   router.use(async (_req, _res, next) => {
     try {
@@ -130,7 +239,7 @@ function buildApiRouter(): Router {
   });
 
   // Teacher Login (First login uses 8944; each teacher has an isolated account & hashed password)
-  router.post('/auth/teacher/login', async (req, res) => {
+  router.post('/auth/teacher/login', teacherLoginLimiter, async (req, res) => {
     try {
       const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
       const password = typeof req.body?.password === 'string' ? req.body.password.trim() : '';
@@ -147,12 +256,12 @@ function buildApiRouter(): Router {
       let teacher = await findTeacherByName(name);
       if (!teacher) {
         if (password !== getInitialTeacherPassword()) {
-          res.status(401).json({ error: 'رمز عبور اولیه برای حساب جدید صحیح نیست (رمز اولیه: 8944).' });
+          res.status(401).json({ error: 'نام معلم یا رمز عبور وارد شده صحیح نیست.' });
           return;
         }
         teacher = await createTeacher(name, password, true);
       } else if (!verifyPassword(password, teacher.password_hash)) {
-        res.status(401).json({ error: 'رمز عبور وارد شده صحیح نیست.' });
+        res.status(401).json({ error: 'نام معلم یا رمز عبور وارد شده صحیح نیست.' });
         return;
       }
 
@@ -177,7 +286,11 @@ function buildApiRouter(): Router {
   });
 
   // Change Teacher Password (only updates authenticated teacher's own hash)
-  router.post('/teacher/change-password', requireTeacherAuth, async (req: AuthenticatedRequest, res) => {
+  router.post(
+    '/teacher/change-password',
+    passwordChangeLimiter,
+    requireTeacherAuth,
+    async (req: AuthenticatedRequest, res) => {
     try {
       if (!req.session || req.session.role !== 'teacher') {
         res.status(401).json({ error: 'دسترسی غیرمجاز' });
@@ -236,21 +349,74 @@ function buildApiRouter(): Router {
         return;
       }
       const title = typeof req.body?.title === 'string' ? req.body.title.trim() : '';
-      const schedule =
-        typeof req.body?.schedule === 'string' && req.body.schedule.trim()
-          ? req.body.schedule.trim()
-          : 'برگزاری آنلاین • هم‌اکنون';
+      const validWeekdays = new Set([
+        'شنبه',
+        'یکشنبه',
+        'دوشنبه',
+        'سه‌شنبه',
+        'چهارشنبه',
+        'پنج‌شنبه',
+        'جمعه',
+      ]);
+      const rawWeekdays = Array.isArray(req.body?.weekdays)
+        ? req.body.weekdays
+        : typeof req.body?.weekdays === 'string'
+          ? req.body.weekdays.split(/[،,]/)
+          : [];
+      const weekdays = rawWeekdays
+        .map((d: unknown) => (typeof d === 'string' ? d.trim() : ''))
+        .filter((d: string) => validWeekdays.has(d));
+
+      const classDate =
+        typeof req.body?.classDate === 'string' ? req.body.classDate.trim() : '';
+      const startTime =
+        typeof req.body?.startTime === 'string' ? req.body.startTime.trim() : '';
+      const endTime =
+        typeof req.body?.endTime === 'string' ? req.body.endTime.trim() : '';
 
       if (!title || title.length > 120) {
         res.status(400).json({ error: 'لطفاً نام معتبر برای کلاس وارد کنید.' });
         return;
       }
+      if (classDate && !/^\d{4}-\d{2}-\d{2}$/.test(classDate)) {
+        res.status(400).json({ error: 'فرمت تاریخ کلاس معتبر نیست.' });
+        return;
+      }
+      const time24Regex = /^([01]\d|2[0-3]):[0-5]\d$/;
+      if (startTime && !time24Regex.test(startTime)) {
+        res.status(400).json({ error: 'فرمت ساعت شروع کلاس معتبر نیست.' });
+        return;
+      }
+      if (endTime && !time24Regex.test(endTime)) {
+        res.status(400).json({ error: 'فرمت ساعت پایان کلاس معتبر نیست.' });
+        return;
+      }
+      if (startTime && endTime && endTime <= startTime) {
+        res.status(400).json({ error: 'ساعت پایان کلاس باید بعد از ساعت شروع باشد.' });
+        return;
+      }
+
+      const fallbackSchedule =
+        typeof req.body?.schedule === 'string' ? req.body.schedule.trim() : '';
+      const schedule = buildScheduleSummary({
+        weekdays,
+        classDate,
+        startTime,
+        endTime,
+        fallbackSchedule,
+      });
 
       const created = await createUniqueClass(
         req.session.teacherId,
         req.session.teacherName,
         title,
-        schedule
+        schedule,
+        {
+          weekdays: weekdays.join('، '),
+          classDate,
+          startTime,
+          endTime,
+        }
       );
       res.status(201).json({ classSession: { ...created, student_count: 0 } });
     } catch (err) {
@@ -258,6 +424,43 @@ function buildApiRouter(): Router {
       res.status(500).json({ error: 'خطا در ساخت کلاس جدید.' });
     }
   });
+
+  router.post(
+    '/teacher/classes/:id/regenerate-code',
+    requireTeacherAuth,
+    async (req: AuthenticatedRequest, res) => {
+      try {
+        if (!req.session || req.session.role !== 'teacher') {
+          res.status(401).json({ error: 'دسترسی غیرمجاز' });
+          return;
+        }
+        const existing = await findClassById(req.params.id);
+        if (!existing || existing.teacher_id !== req.session.teacherId) {
+          res.status(404).json({ error: 'کلاس یافت نشد یا متعلق به شما نیست.' });
+          return;
+        }
+        if (existing.status !== 'active') {
+          res.status(400).json({ error: 'فقط برای کلاس‌های فعال می‌توان کد جدید صادر کرد.' });
+          return;
+        }
+        const updated = await regenerateClassCode(existing.id, req.session.teacherId);
+        if (!updated) {
+          res.status(404).json({ error: 'کلاس یافت نشد.' });
+          return;
+        }
+        const io = getIo();
+        const room = liveRooms.get(updated.id);
+        if (room && io) {
+          room.code = updated.code;
+          await broadcastRoomState(io, room);
+        }
+        res.json({ classSession: updated });
+      } catch (err) {
+        console.error('Regenerate code error:', err);
+        res.status(500).json({ error: 'خطا در تولید کد جدید.' });
+      }
+    }
+  );
 
   router.patch('/teacher/classes/:id/status', requireTeacherAuth, async (req: AuthenticatedRequest, res) => {
     try {
@@ -270,6 +473,18 @@ function buildApiRouter(): Router {
       if (!updated) {
         res.status(404).json({ error: 'کلاس یافت نشد یا متعلق به شما نیست.' });
         return;
+      }
+      if (status === 'ended') {
+        const io = getIo();
+        const room = liveRooms.get(updated.id);
+        if (room && io) {
+          const channel = `class:${updated.id}`;
+          io.to(channel).emit('room:ended', {
+            reason: 'این کلاس توسط مدرس به پایان رسید.',
+          });
+          io.in(channel).disconnectSockets(true);
+        }
+        liveRooms.delete(updated.id);
       }
       res.json({ classSession: updated });
     } catch (err) {
@@ -289,6 +504,16 @@ function buildApiRouter(): Router {
         res.status(404).json({ error: 'کلاس یافت نشد یا دسترسی ندارید.' });
         return;
       }
+      const io = getIo();
+      const room = liveRooms.get(req.params.id);
+      if (room && io) {
+        const channel = `class:${req.params.id}`;
+        io.to(channel).emit('room:ended', {
+          reason: 'این کلاس توسط مدرس حذف شد.',
+        });
+        io.in(channel).disconnectSockets(true);
+      }
+      liveRooms.delete(req.params.id);
       res.json({ ok: true });
     } catch (err) {
       console.error('Delete class error:', err);
@@ -338,6 +563,11 @@ function buildApiRouter(): Router {
         return;
       }
       const student = await addStudentToClass(cls.id, name, grade, false);
+      const io = getIo();
+      const room = liveRooms.get(cls.id);
+      if (room && io) {
+        await broadcastRoomState(io, room);
+      }
       res.status(201).json({ student });
     } catch (err) {
       console.error('Add student error:', err);
@@ -361,6 +591,18 @@ function buildApiRouter(): Router {
         }
         const allowed = Boolean(req.body?.allowed);
         await setStudentMicPermission(cls.id, req.params.studentId, allowed);
+        const io = getIo();
+        const room = liveRooms.get(cls.id);
+        if (room && io) {
+          for (const [sid, p] of room.participants.entries()) {
+            if (p.userId === req.params.studentId && p.role === 'student') {
+              p.micAllowed = allowed;
+              if (!allowed) p.micOn = false;
+              io.to(sid).emit('permission:mic-updated', { allowed });
+            }
+          }
+          await broadcastRoomState(io, room);
+        }
         res.json({ ok: true, allowed });
       } catch (err) {
         console.error('Update student mic error:', err);
@@ -384,6 +626,22 @@ function buildApiRouter(): Router {
           return;
         }
         await removeStudentFromClass(cls.id, req.params.studentId);
+        const io = getIo();
+        const room = liveRooms.get(cls.id);
+        if (room && io) {
+          const channel = `class:${cls.id}`;
+          for (const [sid, p] of Array.from(room.participants.entries())) {
+            if (p.userId === req.params.studentId && p.role === 'student') {
+              io.to(sid).emit('room:kicked', {
+                reason: 'دسترسی شما به این کلاس توسط مدرس حذف شد.',
+              });
+              room.participants.delete(sid);
+              io.to(channel).emit('room:peer-left', { socketId: sid });
+              io.in(sid).disconnectSockets(true);
+            }
+          }
+          await broadcastRoomState(io, room);
+        }
         res.json({ ok: true });
       } catch (err) {
         console.error('Remove student error:', err);
@@ -393,11 +651,13 @@ function buildApiRouter(): Router {
   );
 
   // Student Join with 6-digit code
-  router.post('/auth/student/join', async (req, res) => {
+  router.post('/auth/student/join', studentJoinLimiter, async (req, res) => {
     try {
       const studentName =
         typeof req.body?.studentName === 'string' ? req.body.studentName.trim() : '';
       const code = typeof req.body?.code === 'string' ? req.body.code.trim() : '';
+      const preferredStudentId =
+        typeof req.body?.studentId === 'string' ? req.body.studentId.trim() : undefined;
       const avatar =
         typeof req.body?.avatar === 'string' &&
         (req.body.avatar.startsWith('https://') || req.body.avatar.startsWith('/'))
@@ -424,7 +684,21 @@ function buildApiRouter(): Router {
       }
 
       const existingRoster = await getStudentsByClass(cls.id);
-      let studentRecord = existingRoster.find((s) => s.name === studentName);
+      const room = liveRooms.get(cls.id);
+      const activeOnlineIds = new Set(
+        room ? Array.from(room.participants.values()).map((p) => p.userId) : []
+      );
+
+      let studentRecord = preferredStudentId
+        ? existingRoster.find((s) => s.id === preferredStudentId && s.name === studentName)
+        : undefined;
+
+      if (!studentRecord) {
+        studentRecord = existingRoster.find(
+          (s) => s.name === studentName && !activeOnlineIds.has(s.id)
+        );
+      }
+
       if (!studentRecord) {
         studentRecord = await addStudentToClass(cls.id, studentName, 'دانش‌آموز آنلاین', false);
       }
@@ -489,12 +763,18 @@ function buildApiRouter(): Router {
   return router;
 }
 
-function attachSocketServer(httpServer: http.Server, allowedOrigins: string[] | boolean) {
+function attachSocketServer(httpServer: http.Server, allowedOrigins: string[]) {
   const io = new SocketIOServer(httpServer, {
     cors: {
-      origin: allowedOrigins,
+      origin: allowedOrigins.length > 0 ? allowedOrigins : true,
       methods: ['GET', 'POST'],
       credentials: true,
+    },
+    allowRequest: (req, callback) => {
+      const origin = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
+      const rawHost = req.headers['x-forwarded-host'] || req.headers.host;
+      const reqHost = Array.isArray(rawHost) ? rawHost[0] : rawHost;
+      callback(null, isOriginAllowed(origin, allowedOrigins, reqHost));
     },
     transports: ['websocket', 'polling'],
   });
@@ -562,10 +842,11 @@ function attachSocketServer(httpServer: http.Server, allowedOrigins: string[] | 
       role: session.role,
       avatar: session.role === 'student' ? session.avatar : undefined,
       micAllowed: initialMicAllowed,
-      micOn: session.role === 'teacher',
+      micOn: false,
       cameraOn: false,
       handRaised: false,
       screenSharing: false,
+      screenStreamId: null,
       online: true,
     };
 
@@ -599,6 +880,7 @@ function attachSocketServer(httpServer: http.Server, allowedOrigins: string[] | 
         cameraOn?: boolean;
         handRaised?: boolean;
         screenSharing?: boolean;
+        screenStreamId?: string | null;
       }) => {
         const current = room.participants.get(socket.id);
         if (!current) return;
@@ -622,11 +904,19 @@ function attachSocketServer(httpServer: http.Server, allowedOrigins: string[] | 
         if (typeof payload?.screenSharing === 'boolean') {
           if (current.role === 'teacher') {
             current.screenSharing = payload.screenSharing;
+            current.screenStreamId = payload.screenSharing
+              ? typeof payload.screenStreamId === 'string'
+                ? payload.screenStreamId
+                : current.screenStreamId ?? null
+              : null;
           } else if (payload.screenSharing) {
             socket.emit('permission:denied', {
               reason: 'فقط مدرس مجاز به اشتراک‌گذاری صفحه نمایش است.',
             });
           }
+        } else if (payload?.screenStreamId !== undefined && current.role === 'teacher') {
+          current.screenStreamId =
+            typeof payload.screenStreamId === 'string' ? payload.screenStreamId : null;
         }
 
         await broadcastRoomState(io, room);
@@ -719,6 +1009,7 @@ function attachSocketServer(httpServer: http.Server, allowedOrigins: string[] | 
       io.to(roomChannel).emit('chat:message', {
         id: saved.id,
         classId: saved.class_id,
+        senderUserId: current.userId,
         senderName: saved.sender_name,
         senderRole: saved.sender_role,
         text: saved.text,
@@ -764,6 +1055,28 @@ function attachSocketServer(httpServer: http.Server, allowedOrigins: string[] | 
   return io;
 }
 
+function isOriginAllowed(
+  origin: string | undefined,
+  allowedOrigins: string[],
+  requestHost?: string
+): boolean {
+  if (!origin) return true;
+  if (allowedOrigins.length > 0) {
+    return allowedOrigins.includes(origin);
+  }
+  if (process.env.APP_URL && origin === process.env.APP_URL.replace(/\/$/, '')) {
+    return true;
+  }
+  try {
+    const parsed = new URL(origin);
+    if (requestHost && parsed.host === requestHost) return true;
+    if (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1') return true;
+  } catch {
+    return false;
+  }
+  return false;
+}
+
 const PORT = Number(process.env.PORT || 3000);
 
 async function startServer() {
@@ -774,27 +1087,30 @@ async function startServer() {
 
   const rawOrigins = process.env.CORS_ORIGIN?.trim();
   const allowedOrigins = rawOrigins
-    ? rawOrigins.split(',').map((o) => o.trim()).filter(Boolean)
+    ? rawOrigins.split(',').map((o) => o.trim().replace(/\/$/, '')).filter(Boolean)
     : [];
 
-  app.use(
+  let ioInstance: SocketIOServer | null = null;
+
+  app.use((req, res, next) => {
+    const reqHost = req.get('x-forwarded-host') || req.get('host');
     cors({
       origin: (origin, callback) => {
-        if (!origin || allowedOrigins.length === 0 || allowedOrigins.includes(origin)) {
+        if (isOriginAllowed(origin, allowedOrigins, reqHost)) {
           callback(null, true);
         } else {
           callback(new Error('Origin not allowed by CORS'));
         }
       },
       credentials: true,
-    })
-  );
+    })(req, res, next);
+  });
 
   app.use(express.json({ limit: '1mb' }));
-  app.use('/api', buildApiRouter());
+  app.use('/api', buildApiRouter(() => ioInstance));
 
   const httpServer = http.createServer(app);
-  attachSocketServer(httpServer, allowedOrigins.length > 0 ? allowedOrigins : true);
+  ioInstance = attachSocketServer(httpServer, allowedOrigins);
 
   if (process.env.STANDALONE_BACKEND !== 'true') {
     if (process.env.NODE_ENV !== 'production') {
