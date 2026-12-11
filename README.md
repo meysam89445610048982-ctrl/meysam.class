@@ -1,3 +1,13 @@
+---
+title: Kelasyar
+emoji: 🎓
+colorFrom: blue
+colorTo: indigo
+sdk: docker
+app_port: 7860
+pinned: false
+---
+
 # سامانه آموزش مجازی «کلاس‌یار» (Kelasyar)
 
 سامانه واقعی کلاس آنلاین مشابه Skyroom با ارتباط صوتی و تصویری زنده (**WebRTC** + **STUN/TURN**)، گفتگوی متنی لحظه‌ای (**Socket.IO**)، احراز هویت امن معلمان و دانش‌آموزان، و مدیریت مجوزهای کلاس در سمت سرور.
