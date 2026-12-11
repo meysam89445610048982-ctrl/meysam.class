@@ -26,18 +26,26 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: 22
-          cache: npm
 
       - name: Install dependencies
-        run: npm ci
+        run: npm install --no-audit --no-fund
+
+      - name: Setup Pages
+        uses: actions/configure-pages@v5
 
       - name: Build static frontend for GitHub Pages
         env:
-          GITHUB_PAGES: "true"
           VITE_API_URL: ${{ vars.VITE_API_URL }}
           VITE_SOCKET_URL: ${{ vars.VITE_SOCKET_URL }}
-          VITE_GH_PAGES_BASE: /${{ github.event.repository.name }}/
-        run: npm run build
+        run: |
+          REPO_NAME="${GITHUB_REPOSITORY#*/}"
+          OWNER_NAME="${GITHUB_REPOSITORY%%/*}"
+          if [ "$REPO_NAME" = "${OWNER_NAME}.github.io" ]; then
+            export VITE_GH_PAGES_BASE="/"
+          else
+            export VITE_GH_PAGES_BASE="/${REPO_NAME}/"
+          fi
+          npm run build:pages
 
       - name: Upload artifact
         uses: actions/upload-pages-artifact@v3
