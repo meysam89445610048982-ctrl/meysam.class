@@ -766,7 +766,7 @@ function buildApiRouter(getIo: () => SocketIOServer | null): Router {
 function attachSocketServer(httpServer: http.Server, allowedOrigins: string[]) {
   const io = new SocketIOServer(httpServer, {
     cors: {
-      origin: allowedOrigins.length > 0 ? allowedOrigins : true,
+      origin: true,
       methods: ['GET', 'POST'],
       credentials: true,
     },
@@ -1061,18 +1061,24 @@ function isOriginAllowed(
   requestHost?: string
 ): boolean {
   if (!origin) return true;
-  if (allowedOrigins.length > 0) {
-    return allowedOrigins.includes(origin);
-  }
-  if (process.env.APP_URL && origin === process.env.APP_URL.replace(/\/$/, '')) {
-    return true;
-  }
+  let normalizedOrigin = origin.replace(/\/$/, '');
   try {
     const parsed = new URL(origin);
+    normalizedOrigin = parsed.origin;
     if (requestHost && parsed.host === requestHost) return true;
     if (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1') return true;
   } catch {
     return false;
+  }
+  if (allowedOrigins.length > 0) {
+    return allowedOrigins.includes(normalizedOrigin);
+  }
+  if (process.env.APP_URL) {
+    try {
+      if (normalizedOrigin === new URL(process.env.APP_URL).origin) return true;
+    } catch {
+      if (normalizedOrigin === process.env.APP_URL.replace(/\/$/, '')) return true;
+    }
   }
   return false;
 }
@@ -1087,7 +1093,18 @@ async function startServer() {
 
   const rawOrigins = process.env.CORS_ORIGIN?.trim();
   const allowedOrigins = rawOrigins
-    ? rawOrigins.split(',').map((o) => o.trim().replace(/\/$/, '')).filter(Boolean)
+    ? rawOrigins
+        .split(',')
+        .map((o) => {
+          const trimmed = o.trim().replace(/\/$/, '');
+          if (!trimmed) return '';
+          try {
+            return new URL(trimmed).origin;
+          } catch {
+            return trimmed;
+          }
+        })
+        .filter(Boolean)
     : [];
 
   let ioInstance: SocketIOServer | null = null;
