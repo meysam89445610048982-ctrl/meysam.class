@@ -213,7 +213,9 @@ const DEFAULT_STUDENT_PROFILES = [
 // 2. API CLIENT
 // ============================================================================
 const API_BASE = (import.meta.env.VITE_API_URL || '').replace(/\/$/, '');
-const SOCKET_URL = (import.meta.env.VITE_SOCKET_URL || '').replace(/\/$/, '') || undefined;
+const SOCKET_URL =
+  (import.meta.env.VITE_SOCKET_URL || import.meta.env.VITE_API_URL || '').replace(/\/$/, '') ||
+  undefined;
 
 interface ApiClassRow {
   id: string;
@@ -255,8 +257,21 @@ async function requestJson<T>(
     headers.Authorization = `Bearer ${token}`;
   }
   const res = await fetch(`${API_BASE}${path}`, { ...options, headers });
-  const data = await res.json().catch(() => ({}));
+  const contentType = res.headers.get('content-type') || '';
+  const data = contentType.includes('application/json')
+    ? await res.json().catch(() => ({}))
+    : {};
   if (!res.ok) {
+    if (
+      !API_BASE &&
+      typeof window !== 'undefined' &&
+      window.location.hostname.endsWith('.github.io') &&
+      res.status === 404
+    ) {
+      throw new Error(
+        'سرور بک‌اند کلاس‌یار به نسخه گیت‌هاب پیجز متصل نشده است. لطفاً متغیر VITE_API_URL را تنظیم کنید یا از آدرس سرور اصلی استفاده نمایید.'
+      );
+    }
     throw new Error(typeof data?.error === 'string' ? data.error : 'خطا در ارتباط با سرور');
   }
   return data as T;
@@ -3493,8 +3508,14 @@ const ClassroomPage: React.FC = () => {
     const mq = window.matchMedia('(min-width: 1024px)');
     const sync = () => setIsDesktopViewport(mq.matches);
     sync();
-    mq.addEventListener('change', sync);
-    return () => mq.removeEventListener('change', sync);
+    if (typeof mq.addEventListener === 'function') {
+      mq.addEventListener('change', sync);
+      return () => mq.removeEventListener('change', sync);
+    }
+    if (typeof mq.addListener === 'function') {
+      mq.addListener(sync);
+      return () => mq.removeListener(sync);
+    }
   }, []);
 
   useEffect(() => {
@@ -4648,12 +4669,58 @@ const RouterSwitch: React.FC = () => {
   }
 };
 
+class AppErrorBoundary extends React.Component<
+  { children: React.ReactNode },
+  { hasError: boolean }
+> {
+  constructor(props: { children: React.ReactNode }) {
+    super(props);
+    this.state = { hasError: false };
+  }
+
+  static getDerivedStateFromError(): { hasError: boolean } {
+    return { hasError: true };
+  }
+
+  componentDidCatch(error: unknown): void {
+    console.error('Kelasyar UI render error:', error);
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div className="min-h-screen bg-background text-on-surface flex items-center justify-center p-6">
+          <div className="max-w-md w-full bg-surface-container-lowest border border-outline-variant/50 rounded-2xl p-6 text-center space-y-4 shadow-md">
+            <div className="w-12 h-12 mx-auto rounded-xl bg-error-container text-error flex items-center justify-center">
+              <span className="material-symbols-outlined text-[28px]">error</span>
+            </div>
+            <h1 className="text-headline-sm text-on-surface">خطایی در بارگذاری صفحه رخ داد</h1>
+            <p className="text-body-sm text-on-surface-variant">
+              لطفاً یک‌بار صفحه را بازنشانی کنید. در صورت تکرار، حافظه موقت مرورگر را پاک نمایید.
+            </p>
+            <button
+              type="button"
+              onClick={() => window.location.reload()}
+              className="px-5 py-2.5 rounded-xl bg-primary text-on-primary text-label-lg hover:bg-primary-container transition-colors"
+            >
+              بارگذاری مجدد صفحه
+            </button>
+          </div>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
 export default function App() {
   return (
-    <AppProvider>
-      <RouterSwitch />
-      <GlobalOverlays />
-    </AppProvider>
+    <AppErrorBoundary>
+      <AppProvider>
+        <RouterSwitch />
+        <GlobalOverlays />
+      </AppProvider>
+    </AppErrorBoundary>
   );
 }
 
