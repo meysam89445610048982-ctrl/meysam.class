@@ -20,7 +20,9 @@ import {
   getClassesForTeacher,
   getDatabaseEngine,
   getInitialTeacherPassword,
+  getPasswordStamp,
   getStudentsByClass,
+  normalizeDigits,
   regenerateClassCode,
   removeStudentFromClass,
   requireAuth,
@@ -32,8 +34,8 @@ import {
   setStudentMicPermission,
   signSessionToken,
   updateTeacherPasswordHash,
+  verifyActiveSession,
   verifyPassword,
-  verifySessionToken,
 } from './backend/db.ts';
 
 function toPersianDigitsServer(input: string): string {
@@ -238,11 +240,12 @@ function buildApiRouter(getIo: () => SocketIOServer | null): Router {
     });
   });
 
-  // Teacher Login (First login uses 8944; each teacher has an isolated account & hashed password)
+  // Teacher Login (First login uses initial password; each teacher has an isolated account & hashed password)
   router.post('/auth/teacher/login', teacherLoginLimiter, async (req, res) => {
     try {
       const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
-      const password = typeof req.body?.password === 'string' ? req.body.password.trim() : '';
+      const password =
+        typeof req.body?.password === 'string' ? normalizeDigits(req.body.password.trim()) : '';
 
       if (!name || !password) {
         res.status(400).json({ error: 'لطفاً نام معلم و رمز عبور را وارد کنید.' });
@@ -269,6 +272,7 @@ function buildApiRouter(getIo: () => SocketIOServer | null): Router {
         role: 'teacher',
         teacherId: teacher.id,
         teacherName: teacher.name,
+        pwStamp: getPasswordStamp(teacher.password_hash),
       });
 
       res.json({
@@ -297,9 +301,13 @@ function buildApiRouter(getIo: () => SocketIOServer | null): Router {
         return;
       }
       const currentPassword =
-        typeof req.body?.currentPassword === 'string' ? req.body.currentPassword.trim() : '';
+        typeof req.body?.currentPassword === 'string'
+          ? normalizeDigits(req.body.currentPassword.trim())
+          : '';
       const newPassword =
-        typeof req.body?.newPassword === 'string' ? req.body.newPassword.trim() : '';
+        typeof req.body?.newPassword === 'string'
+          ? normalizeDigits(req.body.newPassword.trim())
+          : '';
 
       if (!currentPassword || !newPassword) {
         res.status(400).json({ error: 'لطفاً رمز عبور فعلی و رمز عبور جدید را وارد کنید.' });
@@ -320,8 +328,18 @@ function buildApiRouter(getIo: () => SocketIOServer | null): Router {
         return;
       }
 
-      await updateTeacherPasswordHash(teacher.id, newPassword);
-      res.json({ ok: true, message: 'رمز عبور فقط برای حساب شما با موفقیت تغییر یافت.' });
+      const newHash = await updateTeacherPasswordHash(teacher.id, newPassword);
+      const refreshedToken = signSessionToken({
+        role: 'teacher',
+        teacherId: teacher.id,
+        teacherName: teacher.name,
+        pwStamp: getPasswordStamp(newHash),
+      });
+      res.json({
+        ok: true,
+        token: refreshedToken,
+        message: 'رمز عبور فقط برای حساب شما با موفقیت تغییر یافت.',
+      });
     } catch (err) {
       console.error('Change password error:', err);
       res.status(500).json({ error: 'خطا در تغییر رمز عبور.' });
@@ -655,14 +673,26 @@ function buildApiRouter(getIo: () => SocketIOServer | null): Router {
     try {
       const studentName =
         typeof req.body?.studentName === 'string' ? req.body.studentName.trim() : '';
-      const code = typeof req.body?.code === 'string' ? req.body.code.trim() : '';
+      const code =
+        typeof req.body?.code === 'string' ? normalizeDigits(req.body.code.trim()) : '';
       const preferredStudentId =
         typeof req.body?.studentId === 'string' ? req.body.studentId.trim() : undefined;
-      const avatar =
-        typeof req.body?.avatar === 'string' &&
-        (req.body.avatar.startsWith('https://') || req.body.avatar.startsWith('/'))
-          ? req.body.avatar
-          : undefined;
+      const rawAvatar = typeof req.body?.avatar === 'string' ? req.body.avatar.trim() : '';
+      let avatar: string | undefined;
+      if (rawAvatar && rawAvatar.length <= 512) {
+        if (rawAvatar.startsWith('/') && !rawAvatar.startsWith('//')) {
+          avatar = rawAvatar;
+        } else {
+          try {
+            const parsedAvatar = new URL(rawAvatar);
+            if (parsedAvatar.protocol === 'https:') {
+              avatar = parsedAvatar.toString();
+            }
+          } catch {
+            avatar = undefined;
+          }
+        }
+      }
 
       if (!studentName || studentName.length > 80) {
         res.status(400).json({ error: 'لطفاً نام و نام خانوادگی معتبر وارد کنید.' });
@@ -760,6 +790,10 @@ function buildApiRouter(getIo: () => SocketIOServer | null): Router {
     });
   });
 
+  router.use((_req, res) => {
+    res.status(404).json({ error: 'مسیر درخواستی یافت نشد.' });
+  });
+
   return router;
 }
 
@@ -779,24 +813,28 @@ function attachSocketServer(httpServer: http.Server, allowedOrigins: string[]) {
     transports: ['websocket', 'polling'],
   });
 
-  io.use((socket, next) => {
-    const token =
-      typeof socket.handshake.auth?.token === 'string' ? socket.handshake.auth.token : undefined;
-    const session = verifySessionToken(token);
-    if (!session) {
-      next(new Error('UNAUTHORIZED'));
-      return;
+  io.use(async (socket, next) => {
+    try {
+      const token =
+        typeof socket.handshake.auth?.token === 'string' ? socket.handshake.auth.token : undefined;
+      const session = await verifyActiveSession(token);
+      if (!session) {
+        next(new Error('UNAUTHORIZED'));
+        return;
+      }
+      const requestedClassId =
+        typeof socket.handshake.auth?.classId === 'string'
+          ? socket.handshake.auth.classId
+          : undefined;
+      if (session.role === 'student' && requestedClassId && requestedClassId !== session.classId) {
+        next(new Error('FORBIDDEN_CLASS'));
+        return;
+      }
+      socket.data.session = session;
+      next();
+    } catch {
+      next(new Error('AUTH_ERROR'));
     }
-    const requestedClassId =
-      typeof socket.handshake.auth?.classId === 'string'
-        ? socket.handshake.auth.classId
-        : undefined;
-    if (session.role === 'student' && requestedClassId && requestedClassId !== session.classId) {
-      next(new Error('FORBIDDEN_CLASS'));
-      return;
-    }
-    socket.data.session = session;
-    next();
   });
 
   io.on('connection', async (socket: Socket) => {
@@ -832,7 +870,14 @@ function attachSocketServer(httpServer: http.Server, allowedOrigins: string[]) {
     if (session.role === 'student') {
       const roster = await getStudentsByClass(room.classId);
       const studentRow = roster.find((r) => r.id === session.studentId);
-      initialMicAllowed = studentRow ? Boolean(studentRow.mic_allowed) : false;
+      if (!studentRow) {
+        socket.emit('room:kicked', {
+          reason: 'دسترسی شما به این کلاس لغو شده است.',
+        });
+        socket.disconnect(true);
+        return;
+      }
+      initialMicAllowed = Boolean(studentRow.mic_allowed);
     }
 
     const participant: LiveParticipant = {
@@ -1109,6 +1154,12 @@ async function startServer() {
 
   let ioInstance: SocketIOServer | null = null;
 
+  app.use((_req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    next();
+  });
+
   app.use((req, res, next) => {
     const reqHost = req.get('x-forwarded-host') || req.get('host');
     cors({
@@ -1116,7 +1167,7 @@ async function startServer() {
         if (isOriginAllowed(origin, allowedOrigins, reqHost)) {
           callback(null, true);
         } else {
-          callback(new Error('Origin not allowed by CORS'));
+          callback(null, false);
         }
       },
       credentials: true,
@@ -1147,6 +1198,12 @@ async function startServer() {
       }
     }
   }
+
+  app.use((err: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+    console.error('Unhandled server error:', err);
+    if (res.headersSent) return;
+    res.status(500).json({ error: 'خطای داخلی سرور رخ داد.' });
+  });
 
   httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`Kelasyar server listening on port ${PORT} (DB: ${getDatabaseEngine()})`);

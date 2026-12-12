@@ -95,6 +95,40 @@ function toPersianDigits(input: number | string): string {
   return String(input).replace(/\d/g, (digit) => persianDigits[Number(digit)] ?? digit);
 }
 
+function toEnglishDigits(input: string): string {
+  return input
+    .replace(/[۰-۹]/g, (d) => String(d.charCodeAt(0) - 0x06f0))
+    .replace(/[٠-٩]/g, (d) => String(d.charCodeAt(0) - 0x0660));
+}
+
+async function copyTextToClipboard(text: string): Promise<boolean> {
+  if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // Fallback to execCommand below for iframes / non-secure contexts
+    }
+  }
+  if (typeof document === 'undefined') return false;
+  try {
+    const textarea = document.createElement('textarea');
+    textarea.value = text;
+    textarea.setAttribute('readonly', '');
+    textarea.style.position = 'fixed';
+    textarea.style.top = '-9999px';
+    textarea.style.opacity = '0';
+    document.body.appendChild(textarea);
+    textarea.focus();
+    textarea.select();
+    const ok = document.execCommand('copy');
+    document.body.removeChild(textarea);
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
 function formatDurationPersian(totalSeconds: number): string {
   const hrs = Math.floor(totalSeconds / 3600);
   const mins = Math.floor((totalSeconds % 3600) / 60);
@@ -293,6 +327,7 @@ function useClassroomRealtime({
   onRoomClosed: () => void;
 }) {
   const [connected, setConnected] = useState(false);
+  const [roomClassCode, setRoomClassCode] = useState<string | null>(null);
   const [participants, setParticipants] = useState<LiveParticipant[]>([]);
   const [roster, setRoster] = useState<RoomRosterItem[]>([]);
   const [globalChatEnabled, setGlobalChatEnabled] = useState(true);
@@ -307,7 +342,9 @@ function useClassroomRealtime({
 
   const [localStream, setLocalStream] = useState<MediaStream | null>(null);
   const [localScreenStream, setLocalScreenStream] = useState<MediaStream | null>(null);
-  const [remoteStreams, setRemoteStreams] = useState<Record<string, MediaStream[]>>({});
+  const [remoteStreams, setRemoteStreams] = useState<
+    Record<string, Array<{ id: string; stream: MediaStream }>>
+  >({});
 
   const socketRef = useRef<Socket | null>(null);
   const peersRef = useRef<Map<string, RTCPeerConnection>>(new Map());
@@ -319,6 +356,7 @@ function useClassroomRealtime({
         makingOffer: boolean;
         ignoreOffer: boolean;
         needsNegotiation: boolean;
+        iceRestarted: boolean;
         pendingCandidates: RTCIceCandidateInit[];
       }
     >
@@ -407,6 +445,7 @@ function useClassroomRealtime({
         makingOffer: false,
         ignoreOffer: false,
         needsNegotiation: false,
+        iceRestarted: false,
         pendingCandidates: [] as RTCIceCandidateInit[],
       };
       peerStateRef.current.set(remoteSocketId, state);
@@ -441,35 +480,65 @@ function useClassroomRealtime({
       pc.ontrack = (event) => {
         const [incomingStream] = event.streams;
         if (incomingStream) {
-          const snapshot = new MediaStream(incomingStream.getTracks());
-          setRemoteStreams((prev) => {
-            const list = prev[remoteSocketId] || [];
-            const filtered = list.filter((s) => s.id !== snapshot.id);
-            return {
-              ...prev,
-              [remoteSocketId]: [...filtered, snapshot],
-            };
-          });
+          const streamId = incomingStream.id;
+          const refreshStream = () => {
+            const liveTracks = incomingStream.getTracks().filter((t) => t.readyState !== 'ended');
+            setRemoteStreams((prev) => {
+              const list = prev[remoteSocketId] || [];
+              const filtered = list.filter((entry) => entry.id !== streamId);
+              if (liveTracks.length === 0) {
+                return { ...prev, [remoteSocketId]: filtered };
+              }
+              return {
+                ...prev,
+                [remoteSocketId]: [...filtered, { id: streamId, stream: new MediaStream(liveTracks) }],
+              };
+            });
+          };
+          incomingStream.onremovetrack = refreshStream;
+          event.track.onended = refreshStream;
+          refreshStream();
         } else if (event.track) {
-          setRemoteStreams((prev) => {
-            const list = prev[remoteSocketId] || [];
-            const fallback = list[0];
-            const updated = fallback
-              ? new MediaStream([
-                  ...fallback.getTracks().filter((t) => t.id !== event.track.id),
-                  event.track,
-                ])
-              : new MediaStream([event.track]);
-            return {
-              ...prev,
-              [remoteSocketId]: [updated, ...list.slice(1)],
-            };
-          });
+          const fallbackId = '__default__';
+          const refreshFallback = () => {
+            setRemoteStreams((prev) => {
+              const list = prev[remoteSocketId] || [];
+              const existing = list.find((entry) => entry.id === fallbackId);
+              const baseTracks = existing
+                ? existing.stream.getTracks().filter((t) => t.id !== event.track.id && t.readyState !== 'ended')
+                : [];
+              const nextTracks =
+                event.track.readyState !== 'ended' ? [...baseTracks, event.track] : baseTracks;
+              const others = list.filter((entry) => entry.id !== fallbackId);
+              if (nextTracks.length === 0) {
+                return { ...prev, [remoteSocketId]: others };
+              }
+              return {
+                ...prev,
+                [remoteSocketId]: [{ id: fallbackId, stream: new MediaStream(nextTracks) }, ...others],
+              };
+            });
+          };
+          event.track.onended = refreshFallback;
+          refreshFallback();
         }
       };
 
       pc.onconnectionstatechange = () => {
-        if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
+        if (pc.connectionState === 'connected') {
+          state.iceRestarted = false;
+        } else if (pc.connectionState === 'failed') {
+          if (!state.iceRestarted) {
+            state.iceRestarted = true;
+            try {
+              pc.restartIce();
+            } catch {
+              cleanupPeer(remoteSocketId);
+            }
+          } else {
+            cleanupPeer(remoteSocketId);
+          }
+        } else if (pc.connectionState === 'closed') {
           cleanupPeer(remoteSocketId);
         }
       };
@@ -513,186 +582,210 @@ function useClassroomRealtime({
     if (!token || !classId) return;
 
     let isDisposed = false;
+    let activeSocket: Socket | null = null;
 
-    requestJson<{ iceServers: RTCIceServer[] }>('/api/webrtc/ice-config', {}, token)
-      .then((cfg) => {
+    const initRealtime = async () => {
+      try {
+        const cfg = await requestJson<{ iceServers: RTCIceServer[] }>(
+          '/api/webrtc/ice-config',
+          {},
+          token
+        );
         if (!isDisposed && Array.isArray(cfg.iceServers) && cfg.iceServers.length > 0) {
           iceServersRef.current = cfg.iceServers;
         }
-      })
-      .catch(() => {});
-
-    const socket = io(SOCKET_URL, {
-      auth: { token, classId },
-      reconnection: true,
-      reconnectionAttempts: 10,
-      reconnectionDelay: 1000,
-    });
-    socketRef.current = socket;
-
-    socket.on('connect', () => {
-      setConnected(true);
-      setSelfSocketId(socket.id ?? null);
-    });
-
-    socket.on('disconnect', () => setConnected(false));
-
-    socket.on('room:error', (p: { error?: string }) => {
-      if (p?.error) onNotifyRef.current(p.error);
-    });
-
-    socket.on('room:ended', (p: { reason?: string }) => {
-      onNotifyRef.current(p?.reason || 'کلاس به پایان رسید.');
-      onRoomClosedRef.current();
-    });
-
-    socket.on('room:kicked', (p: { reason?: string }) => {
-      onNotifyRef.current(p?.reason || 'دسترسی شما به این کلاس حذف شد.');
-      onRoomClosedRef.current();
-    });
-
-    socket.on('permission:denied', (p: { reason?: string }) => {
-      if (p?.reason) onNotifyRef.current(p.reason);
-    });
-
-    socket.on('permission:mic-updated', (p: { allowed?: boolean }) => {
-      const allowed = Boolean(p?.allowed);
-      setMicAllowed(allowed);
-      if (!allowed) {
-        setMicOn(false);
-        const audioTrack = localStreamRef.current?.getAudioTracks()[0];
-        if (audioTrack) audioTrack.enabled = false;
-        syncTracksToPeers(localStreamRef.current, localScreenRef.current);
-        onNotifyRef.current('مدرس دسترسی میکروفون شما را بست');
-      } else {
-        onNotifyRef.current('مدرس اجازه استفاده از میکروفون را به شما داد');
+      } catch {
+        // Fallback to default STUN servers
       }
-    });
 
-    socket.on(
-      'room:state',
-      (payload: {
-        classInfo: { globalChatEnabled: boolean };
-        participants: LiveParticipant[];
-        roster: RoomRosterItem[];
-      }) => {
-        setParticipants(payload.participants || []);
-        setRoster(payload.roster || []);
-        setGlobalChatEnabled(Boolean(payload.classInfo?.globalChatEnabled));
+      if (isDisposed) return;
 
-        const me = payload.participants?.find((p) => p.socketId === socket.id);
-        if (me) {
-          setMicAllowed(me.micAllowed);
-          setMicOn(me.micOn);
-          setCameraOn(me.cameraOn);
-          setHandRaised(me.handRaised);
-          setScreenSharing(me.screenSharing);
+      const socket = io(SOCKET_URL, {
+        auth: { token, classId },
+        reconnection: true,
+        reconnectionAttempts: 10,
+        reconnectionDelay: 1000,
+      });
+      activeSocket = socket;
+      socketRef.current = socket;
+
+      socket.on('connect', () => {
+        setConnected(true);
+        setSelfSocketId(socket.id ?? null);
+      });
+
+      socket.on('disconnect', () => setConnected(false));
+
+      socket.on('room:error', (p: { error?: string }) => {
+        if (p?.error) onNotifyRef.current(p.error);
+      });
+
+      socket.on('room:ended', (p: { reason?: string }) => {
+        socket.io.opts.reconnection = false;
+        socket.disconnect();
+        onNotifyRef.current(p?.reason || 'کلاس به پایان رسید.');
+        onRoomClosedRef.current();
+      });
+
+      socket.on('room:kicked', (p: { reason?: string }) => {
+        socket.io.opts.reconnection = false;
+        socket.disconnect();
+        onNotifyRef.current(p?.reason || 'دسترسی شما به این کلاس حذف شد.');
+        onRoomClosedRef.current();
+      });
+
+      socket.on('permission:denied', (p: { reason?: string }) => {
+        if (p?.reason) onNotifyRef.current(p.reason);
+      });
+
+      socket.on('permission:mic-updated', (p: { allowed?: boolean }) => {
+        const allowed = Boolean(p?.allowed);
+        setMicAllowed(allowed);
+        if (!allowed) {
+          setMicOn(false);
+          const audioTrack = localStreamRef.current?.getAudioTracks()[0];
+          if (audioTrack) audioTrack.enabled = false;
+          syncTracksToPeers(localStreamRef.current, localScreenRef.current);
+          onNotifyRef.current('مدرس دسترسی میکروفون شما را بست');
+        } else {
+          onNotifyRef.current('مدرس اجازه استفاده از میکروفون را به شما داد');
         }
-      }
-    );
+      });
 
-    socket.on('chat:history', (p: { messages: ChatMessage[] }) => setMessages(p.messages || []));
-
-    socket.on('chat:message', (msg: ChatMessage) => {
-      setMessages((prev) => (prev.some((m) => m.id === msg.id) ? prev : [...prev, msg]));
-    });
-
-    socket.on('room:peer-joined', async (payload: { socketId: string }) => {
-      if (!payload?.socketId || payload.socketId === socket.id) return;
-      const pc = createPeerConnection(payload.socketId);
-      const state = peerStateRef.current.get(payload.socketId);
-      if (pc.getSenders().length === 0 && !state?.makingOffer) {
-        try {
-          if (state) state.makingOffer = true;
-          const offer = await pc.createOffer({
-            offerToReceiveAudio: true,
-            offerToReceiveVideo: true,
-          });
-          await pc.setLocalDescription(offer);
-          socket.emit('webrtc:offer', { toSocketId: payload.socketId, sdp: pc.localDescription });
-        } catch {
-          // handled by negotiation
-        } finally {
-          if (state) state.makingOffer = false;
-        }
-      }
-    });
-
-    socket.on(
-      'webrtc:offer',
-      async (payload: { fromSocketId: string; sdp: RTCSessionDescriptionInit }) => {
-        if (!payload?.fromSocketId || !payload?.sdp) return;
-        const pc = createPeerConnection(payload.fromSocketId);
-        const state = peerStateRef.current.get(payload.fromSocketId);
-        const polite = Boolean(socket.id && socket.id < payload.fromSocketId);
-        const offerCollision = Boolean(state?.makingOffer) || pc.signalingState !== 'stable';
-        const ignoreOffer = !polite && offerCollision;
-        if (state) state.ignoreOffer = ignoreOffer;
-        if (ignoreOffer) return;
-
-        try {
-          await pc.setRemoteDescription(new RTCSessionDescription(payload.sdp));
-          if (state?.pendingCandidates.length) {
-            const queued = state.pendingCandidates.splice(0);
-            for (const cand of queued) {
-              await pc.addIceCandidate(new RTCIceCandidate(cand)).catch(() => {});
-            }
+      socket.on(
+        'room:state',
+        (payload: {
+          classInfo: { code?: string; globalChatEnabled: boolean };
+          participants: LiveParticipant[];
+          roster: RoomRosterItem[];
+        }) => {
+          setParticipants(payload.participants || []);
+          setRoster(payload.roster || []);
+          setGlobalChatEnabled(Boolean(payload.classInfo?.globalChatEnabled));
+          if (payload.classInfo?.code) {
+            setRoomClassCode(payload.classInfo.code);
           }
-          const answer = await pc.createAnswer();
-          await pc.setLocalDescription(answer);
-          socket.emit('webrtc:answer', { toSocketId: payload.fromSocketId, sdp: pc.localDescription });
-        } catch {
-          // ignore
-        }
-      }
-    );
 
-    socket.on(
-      'webrtc:answer',
-      async (payload: { fromSocketId: string; sdp: RTCSessionDescriptionInit }) => {
-        const pc = peersRef.current.get(payload.fromSocketId);
-        const state = peerStateRef.current.get(payload.fromSocketId);
-        if (!pc || !payload?.sdp) return;
-        try {
-          await pc.setRemoteDescription(new RTCSessionDescription(payload.sdp));
-          if (state?.pendingCandidates.length) {
-            const queued = state.pendingCandidates.splice(0);
-            for (const cand of queued) {
-              await pc.addIceCandidate(new RTCIceCandidate(cand)).catch(() => {});
-            }
+          const me = payload.participants?.find((p) => p.socketId === socket.id);
+          if (me) {
+            setMicAllowed(me.micAllowed);
+            setMicOn(me.micOn);
+            setCameraOn(me.cameraOn);
+            setHandRaised(me.handRaised);
+            setScreenSharing(me.screenSharing);
           }
-        } catch {
-          // ignore
         }
-      }
-    );
+      );
 
-    socket.on(
-      'webrtc:ice-candidate',
-      async (payload: { fromSocketId: string; candidate: RTCIceCandidateInit }) => {
-        const pc = peersRef.current.get(payload.fromSocketId);
-        const state = peerStateRef.current.get(payload.fromSocketId);
-        if (!pc || !payload?.candidate) return;
-        if (!pc.remoteDescription) {
-          state?.pendingCandidates.push(payload.candidate);
-          return;
-        }
-        try {
-          await pc.addIceCandidate(new RTCIceCandidate(payload.candidate));
-        } catch {
-          // ignore
-        }
-      }
-    );
+      socket.on('chat:history', (p: { messages: ChatMessage[] }) => setMessages(p.messages || []));
 
-    socket.on('room:peer-left', (p: { socketId: string }) => {
-      if (p?.socketId) cleanupPeer(p.socketId);
-    });
+      socket.on('chat:message', (msg: ChatMessage) => {
+        setMessages((prev) => (prev.some((m) => m.id === msg.id) ? prev : [...prev, msg]));
+      });
+
+      socket.on('room:peer-joined', async (payload: { socketId: string }) => {
+        if (!payload?.socketId || payload.socketId === socket.id) return;
+        const pc = createPeerConnection(payload.socketId);
+        const state = peerStateRef.current.get(payload.socketId);
+        if (pc.getSenders().length === 0 && !state?.makingOffer) {
+          try {
+            if (state) state.makingOffer = true;
+            const offer = await pc.createOffer({
+              offerToReceiveAudio: true,
+              offerToReceiveVideo: true,
+            });
+            await pc.setLocalDescription(offer);
+            socket.emit('webrtc:offer', { toSocketId: payload.socketId, sdp: pc.localDescription });
+          } catch {
+            // handled by negotiation
+          } finally {
+            if (state) state.makingOffer = false;
+          }
+        }
+      });
+
+      socket.on(
+        'webrtc:offer',
+        async (payload: { fromSocketId: string; sdp: RTCSessionDescriptionInit }) => {
+          if (!payload?.fromSocketId || !payload?.sdp) return;
+          const pc = createPeerConnection(payload.fromSocketId);
+          const state = peerStateRef.current.get(payload.fromSocketId);
+          const polite = Boolean(socket.id && socket.id < payload.fromSocketId);
+          const offerCollision = Boolean(state?.makingOffer) || pc.signalingState !== 'stable';
+          const ignoreOffer = !polite && offerCollision;
+          if (state) state.ignoreOffer = ignoreOffer;
+          if (ignoreOffer) return;
+
+          try {
+            await pc.setRemoteDescription(new RTCSessionDescription(payload.sdp));
+            if (state?.pendingCandidates.length) {
+              const queued = state.pendingCandidates.splice(0);
+              for (const cand of queued) {
+                await pc.addIceCandidate(new RTCIceCandidate(cand)).catch(() => {});
+              }
+            }
+            const answer = await pc.createAnswer();
+            await pc.setLocalDescription(answer);
+            socket.emit('webrtc:answer', { toSocketId: payload.fromSocketId, sdp: pc.localDescription });
+          } catch {
+            // ignore
+          }
+        }
+      );
+
+      socket.on(
+        'webrtc:answer',
+        async (payload: { fromSocketId: string; sdp: RTCSessionDescriptionInit }) => {
+          const pc = peersRef.current.get(payload.fromSocketId);
+          const state = peerStateRef.current.get(payload.fromSocketId);
+          if (!pc || !payload?.sdp) return;
+          try {
+            await pc.setRemoteDescription(new RTCSessionDescription(payload.sdp));
+            if (state?.pendingCandidates.length) {
+              const queued = state.pendingCandidates.splice(0);
+              for (const cand of queued) {
+                await pc.addIceCandidate(new RTCIceCandidate(cand)).catch(() => {});
+              }
+            }
+          } catch {
+            // ignore
+          }
+        }
+      );
+
+      socket.on(
+        'webrtc:ice-candidate',
+        async (payload: { fromSocketId: string; candidate: RTCIceCandidateInit }) => {
+          const pc = peersRef.current.get(payload.fromSocketId);
+          const state = peerStateRef.current.get(payload.fromSocketId);
+          if (!pc || !payload?.candidate) return;
+          if (!pc.remoteDescription) {
+            state?.pendingCandidates.push(payload.candidate);
+            return;
+          }
+          try {
+            await pc.addIceCandidate(new RTCIceCandidate(payload.candidate));
+          } catch {
+            // ignore
+          }
+        }
+      );
+
+      socket.on('room:peer-left', (p: { socketId: string }) => {
+        if (p?.socketId) cleanupPeer(p.socketId);
+      });
+    };
+
+    void initRealtime();
 
     return () => {
       isDisposed = true;
-      socket.disconnect();
+      if (activeSocket) {
+        activeSocket.io.opts.reconnection = false;
+        activeSocket.disconnect();
+      }
       socketRef.current = null;
+      setRoomClassCode(null);
       for (const sid of Array.from(peersRef.current.keys())) cleanupPeer(sid);
       if (localStreamRef.current) {
         localStreamRef.current.getTracks().forEach((t) => t.stop());
@@ -788,10 +881,10 @@ function useClassroomRealtime({
     socketRef.current?.emit('media:update', { cameraOn: nextCam });
   }, [cameraOn, ensureMediaStream, syncTracksToPeers]);
 
-  const toggleScreenShare = useCallback(async () => {
+  const toggleScreenShare = useCallback(async (): Promise<boolean> => {
     if (role !== 'teacher') {
       onNotifyRef.current('فقط مدرس مجاز به اشتراک‌گذاری صفحه نمایش است.');
-      return;
+      return false;
     }
     if (screenSharing) {
       if (localScreenRef.current) {
@@ -802,11 +895,11 @@ function useClassroomRealtime({
       setScreenSharing(false);
       syncTracksToPeers(localStreamRef.current, null);
       socketRef.current?.emit('media:update', { screenSharing: false, screenStreamId: null });
-      return;
+      return false;
     }
     if (!navigator.mediaDevices?.getDisplayMedia) {
       onNotifyRef.current('اشتراک‌گذاری صفحه نمایش در مرورگر این دستگاه پشتیبانی نمی‌شود.');
-      return;
+      return false;
     }
     try {
       const screen = await navigator.mediaDevices.getDisplayMedia({ video: true });
@@ -828,8 +921,10 @@ function useClassroomRealtime({
           socketRef.current?.emit('media:update', { screenSharing: false, screenStreamId: null });
         };
       }
+      return true;
     } catch {
       onNotifyRef.current('اشتراک‌گذاری صفحه لغو شد.');
+      return false;
     }
   }, [role, screenSharing, syncTracksToPeers]);
 
@@ -859,6 +954,7 @@ function useClassroomRealtime({
 
   return {
     connected,
+    roomClassCode,
     selfSocketId,
     participants,
     roster,
@@ -1074,11 +1170,14 @@ const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const updateTeacherPassword = async (currentPassword: string, newPassword: string) => {
     if (!sessionToken) return { ok: false, error: 'نشست کاربری یافت نشد.' };
     try {
-      await requestJson<{ ok: boolean; message: string }>(
+      const res = await requestJson<{ ok: boolean; message: string; token?: string }>(
         '/api/teacher/change-password',
         { method: 'POST', body: JSON.stringify({ currentPassword, newPassword }) },
         sessionToken
       );
+      if (res.token) {
+        setSessionToken(res.token);
+      }
       setMustChangePassword(false);
       pushNotification('رمز عبور حساب کاربری شما با موفقیت تغییر یافت.');
       showToast('رمز عبور با موفقیت تغییر یافت');
@@ -1967,7 +2066,7 @@ const StudentLoginPage: React.FC = () => {
   const [isLoading, setIsLoading] = useState(false);
 
   const handleCodeChange = (val: string) => {
-    const clean = val.replace(/[^\d]/g, '').slice(0, 6);
+    const clean = toEnglishDigits(val).replace(/[^\d]/g, '').slice(0, 6);
     setClassCode(clean);
     if (!clean) setErrorMsg('لطفاً کد ۶ رقمی کلاس را وارد کنید');
     else if (!/^\d{6}$/.test(clean)) setErrorMsg('کد کلاس وارد شده معتبر نیست');
@@ -1980,7 +2079,8 @@ const StudentLoginPage: React.FC = () => {
       setErrorMsg('لطفاً نام و نام خانوادگی خود را وارد کنید');
       return;
     }
-    if (!/^\d{6}$/.test(classCode.trim())) {
+    const normalizedCode = toEnglishDigits(classCode.trim());
+    if (!/^\d{6}$/.test(normalizedCode)) {
       setErrorMsg('کد کلاس وارد شده معتبر نیست');
       return;
     }
@@ -1988,7 +2088,7 @@ const StudentLoginPage: React.FC = () => {
     setErrorMsg(null);
     const prof = DEFAULT_STUDENT_PROFILES.find((p) => p.id === selectedProfileId);
     const avatar = prof && prof.name === studentName.trim() ? prof.avatar : undefined;
-    const result = await joinClassroomAsStudent(studentName, classCode, avatar);
+    const result = await joinClassroomAsStudent(studentName, normalizedCode, avatar);
     setIsLoading(false);
     if (!result.ok) setErrorMsg(result.error || 'کد کلاس وارد شده معتبر نیست');
   };
@@ -2253,8 +2353,9 @@ const TeacherDashboardPage: React.FC = () => {
   const filteredClasses = classes.filter((c) => filter === 'all' || c.status === filter);
 
   const handleCopyCode = (code: string) => {
-    navigator.clipboard?.writeText(code).catch(() => {});
-    showToast(`کد اختصاصی ${code} با موفقیت کپی شد`);
+    void copyTextToClipboard(code).then((ok) => {
+      showToast(ok ? `کد اختصاصی ${code} با موفقیت کپی شد` : `کد کلاس: ${code}`);
+    });
   };
 
   return (
@@ -2471,10 +2572,13 @@ const MyClassesPage: React.FC = () => {
   const [search, setSearch] = useState('');
   const [filter, setFilter] = useState<'all' | 'active' | 'ended'>('all');
 
+  const normalizedQuery = toEnglishDigits(search.trim());
   const filtered = classes.filter(
     (cls) =>
       (filter === 'all' || cls.status === filter) &&
-      (cls.title.includes(search.trim()) || cls.code.includes(search.trim()))
+      (cls.title.includes(search.trim()) ||
+        cls.code.includes(search.trim()) ||
+        (normalizedQuery.length > 0 && cls.code.includes(normalizedQuery)))
   );
 
   return (
@@ -2553,8 +2657,9 @@ const MyClassesPage: React.FC = () => {
                       <button
                         type="button"
                         onClick={() => {
-                          navigator.clipboard?.writeText(cls.code).catch(() => {});
-                          showToast(`کد ${cls.code} کپی شد`);
+                          void copyTextToClipboard(cls.code).then((ok) => {
+                            showToast(ok ? `کد ${cls.code} کپی شد` : `کد کلاس: ${cls.code}`);
+                          });
                         }}
                         className="text-primary hover:underline tabular-nums font-semibold"
                       >
@@ -2905,10 +3010,15 @@ const CreateClassPage: React.FC = () => {
                 <button
                   type="button"
                   onClick={() => {
-                    navigator.clipboard?.writeText(createdClass.code).catch(() => {});
-                    setCopied(true);
-                    showToast(`کد ${createdClass.code} کپی شد`);
-                    setTimeout(() => setCopied(false), 2000);
+                    void copyTextToClipboard(createdClass.code).then((ok) => {
+                      if (ok) {
+                        setCopied(true);
+                        showToast(`کد ${createdClass.code} کپی شد`);
+                        setTimeout(() => setCopied(false), 2000);
+                      } else {
+                        showToast(`کد کلاس: ${createdClass.code}`);
+                      }
+                    });
                   }}
                   className="min-h-[44px] px-4 rounded-lg bg-secondary-container hover:bg-primary-fixed text-on-primary-fixed-variant text-label-md flex items-center justify-center gap-2"
                 >
@@ -2956,6 +3066,7 @@ const ManageStudentsPage: React.FC = () => {
     addParticipant,
     removeParticipant,
     refreshTeacherData,
+    showToast,
   } = useApp();
   const [search, setSearch] = useState('');
   const [selectedClassId, setSelectedClassId] = useState('all');
@@ -2964,8 +3075,18 @@ const ManageStudentsPage: React.FC = () => {
   const [targetClassId, setTargetClassId] = useState(classes[0]?.id || '');
 
   useEffect(() => {
-    if (!targetClassId && classes.length > 0) setTargetClassId(classes[0].id);
-  }, [classes, targetClassId]);
+    if (classes.length === 0) {
+      if (targetClassId !== '') setTargetClassId('');
+      if (selectedClassId !== 'all') setSelectedClassId('all');
+      return;
+    }
+    if (!classes.some((c) => c.id === targetClassId)) {
+      setTargetClassId(classes[0].id);
+    }
+    if (selectedClassId !== 'all' && !classes.some((c) => c.id === selectedClassId)) {
+      setSelectedClassId('all');
+    }
+  }, [classes, targetClassId, selectedClassId]);
 
   useEffect(() => {
     refreshTeacherData().catch(() => {});
@@ -2980,8 +3101,12 @@ const ManageStudentsPage: React.FC = () => {
   const handleAdd = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newName.trim() || !targetClassId) return;
-    await addParticipant(newName, newGrade, targetClassId);
-    setNewName('');
+    try {
+      await addParticipant(newName, newGrade, targetClassId);
+      setNewName('');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'خطا در افزودن دانش‌آموز');
+    }
   };
 
   return (
@@ -3087,7 +3212,10 @@ const ManageStudentsPage: React.FC = () => {
                   <button
                     type="button"
                     onClick={() =>
-                      toggleRosterStudentMic(student.classId, student.id, !student.micAllowed)
+                      toggleRosterStudentMic(student.classId, student.id, !student.micAllowed).catch(
+                        (err) =>
+                          showToast(err instanceof Error ? err.message : 'خطا در تغییر مجوز میکروفون')
+                      )
                     }
                     className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-label-md ${
                       student.micAllowed
@@ -3103,7 +3231,11 @@ const ManageStudentsPage: React.FC = () => {
                   <button
                     type="button"
                     aria-label="حذف دانش‌آموز"
-                    onClick={() => removeParticipant(student.classId, student.id)}
+                    onClick={() =>
+                      removeParticipant(student.classId, student.id).catch((err) =>
+                        showToast(err instanceof Error ? err.message : 'خطا در حذف دانش‌آموز')
+                      )
+                    }
                     className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-lg text-error hover:bg-error-container/40"
                   >
                     <span className="material-symbols-outlined text-[18px]">person_remove</span>
@@ -3253,7 +3385,18 @@ const VideoStream: React.FC<{
       el.srcObject = null;
     }
   }, [stream]);
-  return <video ref={videoRef} autoPlay playsInline muted={muted} className={className} />;
+  return (
+    <video
+      ref={videoRef}
+      autoPlay
+      playsInline
+      muted={muted}
+      onLoadedMetadata={(e) => {
+        e.currentTarget.play().catch(() => {});
+      }}
+      className={className}
+    />
+  );
 };
 
 const AudioStream: React.FC<{ stream: MediaStream | null | undefined }> = ({ stream }) => {
@@ -3268,7 +3411,17 @@ const AudioStream: React.FC<{ stream: MediaStream | null | undefined }> = ({ str
       el.srcObject = null;
     }
   }, [stream]);
-  return <audio ref={audioRef} autoPlay playsInline className="sr-only" />;
+  return (
+    <audio
+      ref={audioRef}
+      autoPlay
+      playsInline
+      onLoadedMetadata={(e) => {
+        e.currentTarget.play().catch(() => {});
+      }}
+      className="sr-only"
+    />
+  );
 };
 
 const ClassroomPage: React.FC = () => {
@@ -3289,6 +3442,7 @@ const ClassroomPage: React.FC = () => {
   const isTeacher = role === 'teacher';
   const {
     connected,
+    roomClassCode,
     selfSocketId,
     participants,
     roster,
@@ -3384,9 +3538,12 @@ const ClassroomPage: React.FC = () => {
     setChatText('');
   };
 
+  const displayClassCode = roomClassCode || activeClass.code;
+
   const handleCopyInviteCode = () => {
-    navigator.clipboard?.writeText(activeClass.code).catch(() => {});
-    showToast(`کد کلاس ${activeClass.code} کپی شد`);
+    void copyTextToClipboard(displayClassCode).then((ok) => {
+      showToast(ok ? `کد کلاس ${displayClassCode} کپی شد` : `کد کلاس: ${displayClassCode}`);
+    });
   };
 
   const canSendChat = isTeacher || globalChatEnabled;
@@ -3402,14 +3559,17 @@ const ClassroomPage: React.FC = () => {
     if (p.socketId === selfSocketId) {
       return { primaryStream: localStream, screenStream: localScreenStream };
     }
-    const streams = remoteStreams[p.socketId] || [];
-    const screenStream =
+    const entries = remoteStreams[p.socketId] || [];
+    const screenEntry =
       p.screenSharing && p.screenStreamId
-        ? streams.find((s) => s.id === p.screenStreamId) || null
+        ? entries.find((entry) => entry.id === p.screenStreamId) || null
         : null;
-    const primaryStream =
-      streams.find((s) => !screenStream || s.id !== screenStream.id) || null;
-    return { primaryStream, screenStream };
+    const primaryEntry =
+      entries.find((entry) => !screenEntry || entry.id !== screenEntry.id) || null;
+    return {
+      primaryStream: primaryEntry?.stream ?? null,
+      screenStream: screenEntry?.stream ?? null,
+    };
   };
 
   const onlineByUserId = new Map<string, LiveParticipant>();
@@ -3461,7 +3621,7 @@ const ClassroomPage: React.FC = () => {
                 title="کپی کد کلاس"
                 className="inline-flex items-center gap-1 px-2 py-1 min-h-[34px] rounded-md bg-on-secondary-fixed-variant/60 hover:bg-on-secondary-fixed-variant text-secondary-fixed text-label-sm tabular-nums shrink-0"
               >
-                <span dir="ltr">{activeClass.code}</span>
+                <span dir="ltr">{displayClassCode}</span>
                 <span className="material-symbols-outlined text-[13px]">content_copy</span>
               </button>
             </div>
@@ -3614,7 +3774,7 @@ const ClassroomPage: React.FC = () => {
                   <p className="text-body-sm text-secondary-fixed-dim">
                     هنوز دانش‌آموز دیگری وارد این جلسه نشده است. کد{' '}
                     <span dir="ltr" className="text-inverse-primary font-bold">
-                      {activeClass.code}
+                      {displayClassCode}
                     </span>{' '}
                     را به اشتراک بگذارید.
                   </p>
@@ -3896,9 +4056,9 @@ const ClassroomPage: React.FC = () => {
             {isTeacher && (
               <button
                 type="button"
-                onClick={() => {
-                  toggleScreenShare();
-                  setClassroomViewMode('light-presentation');
+                onClick={async () => {
+                  const started = await toggleScreenShare();
+                  if (started) setClassroomViewMode('light-presentation');
                 }}
                 aria-label="اشتراک‌گذاری صفحه"
                 className="flex items-center justify-center gap-2 px-3 sm:px-4 min-w-[44px] h-11 rounded-full bg-on-secondary-fixed-variant/70 hover:bg-primary-container text-on-primary"
@@ -4001,7 +4161,7 @@ const ClassroomPage: React.FC = () => {
               title="کپی کد کلاس"
               className="inline-flex items-center gap-1 px-2 sm:px-2.5 min-h-[36px] rounded-lg bg-primary-fixed text-on-primary-fixed text-label-sm sm:text-label-md tabular-nums shrink-0"
             >
-              <span dir="ltr">{activeClass.code}</span>
+              <span dir="ltr">{displayClassCode}</span>
               <span className="material-symbols-outlined text-[15px]">content_copy</span>
             </button>
           </div>

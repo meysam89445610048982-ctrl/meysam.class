@@ -29,11 +29,22 @@ export function verifyPassword(password: string, storedHash: string): boolean {
   return crypto.timingSafeEqual(derived, expected);
 }
 
+export function normalizeDigits(input: string): string {
+  return input
+    .replace(/[\u06F0-\u06F9]/g, (d) => String(d.charCodeAt(0) - 0x06f0))
+    .replace(/[\u0660-\u0669]/g, (d) => String(d.charCodeAt(0) - 0x0660));
+}
+
+export function getPasswordStamp(passwordHash: string): string {
+  return crypto.createHash('sha256').update(passwordHash).digest('base64url').slice(0, 16);
+}
+
 export type SessionPayload =
   | {
       role: 'teacher';
       teacherId: number;
       teacherName: string;
+      pwStamp: string;
       exp: number;
     }
   | {
@@ -91,6 +102,18 @@ export function verifySessionToken(token: string | undefined): SessionPayload | 
   }
 }
 
+export async function verifyActiveSession(token: string | undefined): Promise<SessionPayload | null> {
+  const session = verifySessionToken(token);
+  if (!session) return null;
+  if (session.role === 'teacher') {
+    const teacher = await findTeacherById(session.teacherId);
+    if (!teacher || getPasswordStamp(teacher.password_hash) !== session.pwStamp) {
+      return null;
+    }
+  }
+  return session;
+}
+
 export interface AuthenticatedRequest extends Request {
   session?: SessionPayload;
 }
@@ -101,24 +124,36 @@ function extractBearerToken(req: Request): string | undefined {
   return header.slice(7).trim();
 }
 
-export function requireAuth(req: AuthenticatedRequest, res: Response, next: NextFunction) {
-  const session = verifySessionToken(extractBearerToken(req));
-  if (!session) {
-    res.status(401).json({ error: 'نشست کاربری نامعتبر یا منقضی شده است.' });
-    return;
+export async function requireAuth(req: AuthenticatedRequest, res: Response, next: NextFunction) {
+  try {
+    const session = await verifyActiveSession(extractBearerToken(req));
+    if (!session) {
+      res.status(401).json({ error: 'نشست کاربری نامعتبر یا منقضی شده است.' });
+      return;
+    }
+    req.session = session;
+    next();
+  } catch (err) {
+    next(err);
   }
-  req.session = session;
-  next();
 }
 
-export function requireTeacherAuth(req: AuthenticatedRequest, res: Response, next: NextFunction) {
-  const session = verifySessionToken(extractBearerToken(req));
-  if (!session || session.role !== 'teacher') {
-    res.status(401).json({ error: 'دسترسی فقط برای مدرس احراز هویت شده مجاز است.' });
-    return;
+export async function requireTeacherAuth(
+  req: AuthenticatedRequest,
+  res: Response,
+  next: NextFunction
+) {
+  try {
+    const session = await verifyActiveSession(extractBearerToken(req));
+    if (!session || session.role !== 'teacher') {
+      res.status(401).json({ error: 'دسترسی فقط برای مدرس احراز هویت شده مجاز است.' });
+      return;
+    }
+    req.session = session;
+    next();
+  } catch (err) {
+    next(err);
   }
-  req.session = session;
-  next();
 }
 
 export interface DbTeacher {
@@ -164,24 +199,54 @@ export interface DbChatMessage {
   created_at: string;
 }
 
-const usePostgres = Boolean(process.env.PGHOST && process.env.PGUSER);
+const usePostgres = Boolean(
+  process.env.DATABASE_URL?.trim() || (process.env.PGHOST?.trim() && process.env.PGUSER?.trim())
+);
 
 let pgPool: Pool | null = null;
 let sqliteDb: DatabaseSync | null = null;
 let initPromise: Promise<void> | null = null;
 
+function resolvePgSsl(): boolean | { rejectUnauthorized: false } {
+  if (process.env.PGSSL === 'false') return false;
+  if (process.env.PGSSL === 'true') return { rejectUnauthorized: false };
+  const url = process.env.DATABASE_URL?.trim();
+  if (url) {
+    if (url.includes('sslmode=disable')) return false;
+    try {
+      const host = new URL(url).hostname;
+      if (host !== 'localhost' && host !== '127.0.0.1' && !host.endsWith('.railway.internal')) {
+        return { rejectUnauthorized: false };
+      }
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
 function getPgPool(): Pool {
   if (!pgPool) {
-    pgPool = new Pool({
-      host: process.env.PGHOST,
-      port: process.env.PGPORT ? Number(process.env.PGPORT) : 5432,
-      user: process.env.PGUSER,
-      password: process.env.PGPASSWORD,
-      database: process.env.PGDATABASE || 'kelasyar',
-      ssl: process.env.PGSSL === 'true' ? { rejectUnauthorized: false } : false,
-      max: 10,
-      connectionTimeoutMillis: 15000,
-    });
+    const connectionString = process.env.DATABASE_URL?.trim();
+    pgPool = new Pool(
+      connectionString
+        ? {
+            connectionString,
+            ssl: resolvePgSsl(),
+            max: 10,
+            connectionTimeoutMillis: 15000,
+          }
+        : {
+            host: process.env.PGHOST,
+            port: process.env.PGPORT ? Number(process.env.PGPORT) : 5432,
+            user: process.env.PGUSER,
+            password: process.env.PGPASSWORD,
+            database: process.env.PGDATABASE || 'kelasyar',
+            ssl: resolvePgSsl(),
+            max: 10,
+            connectionTimeoutMillis: 15000,
+          }
+    );
     pgPool.on('error', (err) => {
       console.error('PostgreSQL pool error:', err);
     });
@@ -191,11 +256,15 @@ function getPgPool(): Pool {
 
 function getSqliteDb(): DatabaseSync {
   if (!sqliteDb) {
-    const dbDir = path.resolve(process.cwd(), 'database');
+    const customPath = process.env.SQLITE_PATH?.trim();
+    const dbPath = customPath
+      ? path.resolve(customPath)
+      : path.resolve(process.cwd(), 'database', 'kelasyar.db');
+    const dbDir = path.dirname(dbPath);
     if (!fs.existsSync(dbDir)) {
       fs.mkdirSync(dbDir, { recursive: true });
     }
-    sqliteDb = new DatabaseSync(path.join(dbDir, 'kelasyar.db'));
+    sqliteDb = new DatabaseSync(dbPath);
     sqliteDb.exec('PRAGMA foreign_keys = ON;');
     sqliteDb.exec('PRAGMA journal_mode = WAL;');
   }
@@ -517,7 +586,7 @@ export async function createTeacher(
 export async function updateTeacherPasswordHash(
   teacherId: number,
   newPlainPassword: string
-): Promise<void> {
+): Promise<string> {
   const newHash = hashPassword(newPlainPassword);
   if (usePostgres) {
     await getPgPool().query(
@@ -526,7 +595,7 @@ export async function updateTeacherPasswordHash(
        WHERE id = $2`,
       [newHash, teacherId]
     );
-    return;
+    return newHash;
   }
   getSqliteDb()
     .prepare(
@@ -535,6 +604,7 @@ export async function updateTeacherPasswordHash(
        WHERE id = ?`
     )
     .run(newHash, teacherId);
+  return newHash;
 }
 
 async function insertClassRow(params: {
@@ -750,6 +820,35 @@ export async function setClassStatus(
   teacherId: number,
   status: 'active' | 'ended'
 ): Promise<DbClass | null> {
+  if (status === 'active') {
+    for (let attempt = 0; attempt < 25; attempt++) {
+      const freshCode = String(crypto.randomInt(100000, 1000000));
+      if (await isActiveCodeTaken(freshCode)) continue;
+      try {
+        if (usePostgres) {
+          const res = await getPgPool().query(
+            `UPDATE classes SET status = 'active', code = $1 WHERE id = $2 AND teacher_id = $3 RETURNING *`,
+            [freshCode, classId, teacherId]
+          );
+          return res.rows[0] || null;
+        }
+        const db = getSqliteDb();
+        const info = db
+          .prepare("UPDATE classes SET status = 'active', code = ? WHERE id = ? AND teacher_id = ?")
+          .run(freshCode, classId, teacherId);
+        if (info.changes === 0) return null;
+        const row = db
+          .prepare('SELECT * FROM classes WHERE id = ? AND teacher_id = ?')
+          .get(classId, teacherId) as Record<string, unknown> | undefined;
+        return row ? mapSqliteClass(row) : null;
+      } catch (err) {
+        if (await isActiveCodeTaken(freshCode)) continue;
+        throw err;
+      }
+    }
+    throw new Error('امکان تولید کد یکتا برای فعال‌سازی مجدد کلاس وجود ندارد.');
+  }
+
   if (usePostgres) {
     const res = await getPgPool().query(
       `UPDATE classes SET status = $1 WHERE id = $2 AND teacher_id = $3 RETURNING *`,
@@ -758,11 +857,10 @@ export async function setClassStatus(
     return res.rows[0] || null;
   }
   const db = getSqliteDb();
-  db.prepare('UPDATE classes SET status = ? WHERE id = ? AND teacher_id = ?').run(
-    status,
-    classId,
-    teacherId
-  );
+  const info = db
+    .prepare('UPDATE classes SET status = ? WHERE id = ? AND teacher_id = ?')
+    .run(status, classId, teacherId);
+  if (info.changes === 0) return null;
   const row = db
     .prepare('SELECT * FROM classes WHERE id = ? AND teacher_id = ?')
     .get(classId, teacherId) as Record<string, unknown> | undefined;
